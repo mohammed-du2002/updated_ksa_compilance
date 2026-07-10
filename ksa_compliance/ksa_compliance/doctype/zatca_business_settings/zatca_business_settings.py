@@ -71,6 +71,7 @@ class ZATCABusinessSettings(Document):
         override_cli_download_url: DF.Data | None
         override_jre_download_url: DF.Data | None
         postal_code: DF.Data | None
+        private_key: DF.Password | None
         production_request_id: DF.Data | None
         production_secret: DF.Password | None
         production_security_token: DF.SmallText | None
@@ -165,6 +166,67 @@ class ZATCABusinessSettings(Document):
             return self._sandbox_private_key_path
 
         return ksa_compliance.zatca_files.get_private_key_path(self.file_prefix)
+
+    def ensure_zatca_files_on_disk(self, is_compliance: bool = False) -> None:
+        """Re-materializes the private key and certificate files on disk from the database if they are missing.
+
+        The ZATCA key/certificate files live under ``sites/<site>/zatca-files`` which is intentionally excluded from
+        backups. As a result, they are lost whenever a site is restored, cloned, or migrated (a common operation on
+        Frappe Cloud), even though the private key and security tokens survive in the database. Regenerating the files
+        on demand makes signing resilient to such operations without requiring the user to re-onboard.
+        """
+        if not self.is_sandbox_server:
+            self._materialize_private_key()
+
+        if is_compliance:
+            self._materialize_certificate(self.compliance_cert_path, self.security_token, is_compliance=True)
+        else:
+            self._materialize_certificate(self.cert_path, self.production_security_token, is_compliance=False)
+
+    def _materialize_private_key(self) -> None:
+        path = ksa_compliance.zatca_files.get_private_key_path(self.file_prefix)
+        if os.path.isfile(path):
+            return
+
+        key = self.get_password('private_key', raise_exception=False) if self.private_key else None
+        if not key:
+            fthrow(
+                ft(
+                    'The ZATCA private key file is missing and cannot be restored automatically. '
+                    'Please re-onboard $company in ZATCA Business Settings to generate a new key.',
+                    company=self.company,
+                ),
+                title=ft('Missing ZATCA Private Key'),
+            )
+
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'wt') as f:
+            f.write(key)
+
+    def _materialize_certificate(self, path: str, security_token: Optional[str], is_compliance: bool) -> None:
+        if os.path.isfile(path):
+            return
+
+        if not security_token:
+            if is_compliance:
+                message = ft(
+                    'The ZATCA compliance certificate is missing. Please re-onboard $company in ZATCA Business '
+                    'Settings.',
+                    company=self.company,
+                )
+            else:
+                message = ft(
+                    'The ZATCA production certificate is missing. Please generate a Production CSID for $company in '
+                    'ZATCA Business Settings.',
+                    company=self.company,
+                )
+            fthrow(message, title=ft('Missing ZATCA Certificate'))
+
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'wb') as cert:
+            cert.write(b'-----BEGIN CERTIFICATE-----\n')
+            cert.write(base64.b64decode(security_token))
+            cert.write(b'\n-----END CERTIFICATE-----')
 
     @property
     def is_sandbox_server(self) -> bool:
@@ -339,9 +401,20 @@ class ZATCABusinessSettings(Document):
         )
 
         logger.info(f'CSR config: {config}')
-        return cli.generate_csr(
+        result = cli.generate_csr(
             self.zatca_cli_path, self.java_home, self.file_prefix, config, simulation=self.is_simulation_server
         )
+
+        # Persist the private key content (encrypted) in the database. The on-disk key file lives under
+        # sites/<site>/zatca-files which is excluded from backups and is therefore lost after a site restore or
+        # migration (e.g. on Frappe Cloud). Keeping a copy in the DB lets us regenerate the file on demand.
+        try:
+            with open(result.private_key_path, 'rt') as key_file:
+                self.private_key = key_file.read()
+        except OSError as e:
+            logger.warning(f'Could not read private key to persist in database: {e}')
+
+        return result
 
     def _format_address(self) -> str:
         """

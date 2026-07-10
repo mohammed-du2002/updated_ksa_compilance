@@ -210,6 +210,10 @@ class SalesInvoiceAdditionalFields(Document):
 
         einvoice = Einvoice(sales_invoice_additional_fields_doc=self, invoice_type=invoice_type)
 
+        # Ensure the key/certificate files exist on disk (they may be missing after a site restore or migration,
+        # e.g. on Frappe Cloud, since they are excluded from backups). They are regenerated from the database.
+        settings.ensure_zatca_files_on_disk(is_compliance=self.is_compliance_mode)
+
         cert_path = settings.compliance_cert_path if self.is_compliance_mode else settings.cert_path
         invoice_xml = generate_xml_file(einvoice.result)
         result = cli.sign_invoice(
