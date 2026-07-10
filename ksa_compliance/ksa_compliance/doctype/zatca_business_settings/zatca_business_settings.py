@@ -2,6 +2,7 @@
 # For license information, please see license.txt
 import base64
 import os
+import tempfile
 from typing import Optional, NoReturn, cast, Literal
 
 from pypika.functions import Count
@@ -29,6 +30,22 @@ from ksa_compliance import logger
 from ksa_compliance.invoice import InvoiceMode
 from ksa_compliance.throw import fthrow
 from ksa_compliance.translation import ft
+
+
+def _atomic_write(path: str, data: bytes) -> None:
+    """Writes [data] to [path] atomically to avoid partial reads if two processes materialize a file concurrently
+    (e.g. multiple batch-sync workers right after a site restore)."""
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=directory)
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
 
 
 class ZATCABusinessSettings(Document):
@@ -188,8 +205,11 @@ class ZATCABusinessSettings(Document):
         if os.path.isfile(path):
             return
 
-        key = self.get_password('private_key', raise_exception=False) if self.private_key else None
-        if not key:
+        # get_password reads the encrypted value from the __Auth table, so it works even if the document column only
+        # holds the dummy placeholder. raise_exception=False returns None when no key was ever stored. The stored value
+        # is the base64-encoded raw key bytes (see _generate_csr).
+        key_b64 = self.get_password('private_key', raise_exception=False)
+        if not key_b64:
             fthrow(
                 ft(
                     'The ZATCA private key file is missing and cannot be restored automatically. '
@@ -199,9 +219,7 @@ class ZATCABusinessSettings(Document):
                 title=ft('Missing ZATCA Private Key'),
             )
 
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, 'wt') as f:
-            f.write(key)
+        _atomic_write(path, base64.b64decode(key_b64))
 
     def _materialize_certificate(self, path: str, security_token: Optional[str], is_compliance: bool) -> None:
         if os.path.isfile(path):
@@ -222,11 +240,8 @@ class ZATCABusinessSettings(Document):
                 )
             fthrow(message, title=ft('Missing ZATCA Certificate'))
 
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, 'wb') as cert:
-            cert.write(b'-----BEGIN CERTIFICATE-----\n')
-            cert.write(base64.b64decode(security_token))
-            cert.write(b'\n-----END CERTIFICATE-----')
+        cert_content = b'-----BEGIN CERTIFICATE-----\n' + base64.b64decode(security_token) + b'\n-----END CERTIFICATE-----'
+        _atomic_write(path, cert_content)
 
     @property
     def is_sandbox_server(self) -> bool:
@@ -407,10 +422,11 @@ class ZATCABusinessSettings(Document):
 
         # Persist the private key content (encrypted) in the database. The on-disk key file lives under
         # sites/<site>/zatca-files which is excluded from backups and is therefore lost after a site restore or
-        # migration (e.g. on Frappe Cloud). Keeping a copy in the DB lets us regenerate the file on demand.
+        # migration (e.g. on Frappe Cloud). Keeping a copy in the DB lets us regenerate the file on demand. We store
+        # the raw file bytes as base64 to be format- and encoding-agnostic (PEM or DER).
         try:
-            with open(result.private_key_path, 'rt') as key_file:
-                self.private_key = key_file.read()
+            with open(result.private_key_path, 'rb') as key_file:
+                self.private_key = base64.b64encode(key_file.read()).decode('ascii')
         except OSError as e:
             logger.warning(f'Could not read private key to persist in database: {e}')
 
